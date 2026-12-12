@@ -84,8 +84,8 @@ pub fn our_path() -> std::path::PathBuf {
     std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n]))
 }
 
-/// The process we are loaded into is rundll32 (the exit guard of inject.rs, which only needs the vi_guard export and
-/// must not start anything). Any other host is a game runtime (larp.exe, or whatever loads .asi files).
+/// The process we are loaded into is rundll32 (the exit guard of inject.rs or the updater's box helper, which only need
+/// the vi_guard / vi_box export and must not start anything). Any other host is a game runtime (larp.exe, or whatever loads .asi files).
 fn host_is_rundll32() -> bool {
     let mut buf = [0u16; 1024];
     let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
@@ -280,6 +280,8 @@ fn start_up() -> u32 { unsafe {
             booted = true;
             // a just-updated version that keeps failing: the previous one is back from the next start (update.rs)
             if !update::on_boot() { RUNNING.store(false, Ordering::SeqCst); return 1; }
+            // the update check (vi_radio.toml auto_update / auto_update_rc) on its own thread: nothing waits for it
+            update::launch();
         }
         match scan {
             Scan::Game { base, size, name, sig } => {

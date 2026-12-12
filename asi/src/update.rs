@@ -1,6 +1,7 @@
 //! Self-update from the project's GitHub releases, for installed copies only (`vi_radio.asi` anywhere, or a DLL in a
-//! `mods` folder; not the `dev` build). Once per game start, a minute after the station is in: ask GitHub for the
-//! latest release; if it is newer than this build, download its asset of this file's name (`vi_radio.asi` or
+//! `mods` folder; not the `dev` build). Once per game start, when the DLL is loaded in the game (`launch`, on its own
+//! thread: nothing waits for it): ask GitHub for the latest release (and, with release candidates on, the newest
+//! one); if it is newer than this build, download its asset of this file's name (`vi_radio.asi` or
 //! `vi_radio.dll`, the same DLL; size and SHA-256 must match what GitHub reports for it, it must be an x64 DLL, and
 //! every function it imports must exist on this PC), rename this file to `<name>.old` (Windows allows renaming a loaded
 //! DLL) and put the new one in its place. It loads at the next game start. Loaders take only `.dll` / `.asi` files, so
@@ -11,13 +12,21 @@
 //! version again when it: rejects the game build the old one ran on, got the game ready twice without running a
 //! minute, was loaded four times in a game process without the game getting ready, or cannot record those counts
 //! (without them it could never roll back). `vi_radio_update.txt` keeps that state.
-//! `auto_update = false` in `vi_radio.toml` next to the DLL turns the download off.
+//!
+//! A version still on that probation is not checked over at launch (installing would replace its `.old`, the only
+//! good copy): it checks once it has run its minute, and then only installs by itself (`on`), never asks mid-game.
+//! A launch check that did run turns the probation checks off for the rest of that session: an update it installed
+//! leaves the state of the next version, which they would take for stale and clear.
+//!
+//! `vi_radio.toml` next to the DLL (see Modes): `auto_update = on | ask | off` (stable releases; default on;
+//! `true` / `false` as before) and `auto_update_rc = off | on | ask` (release candidates; default off). `ask` shows
+//! a Yes / No box at launch; a Yes downloads it, and it loads at the next game start like any update.
 //!
 //! Not covered: the process dying between the two renames of a swap (microseconds) leaves only `<name>.old`
 //! (and `.new` / `.bad`): rename it back to `<name>` by hand.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -29,6 +38,8 @@ use crate::log;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const API_HOST: &str = "api.github.com";
 const API_PATH: &str = "/repos/c4k3ss/GTA-VI-Spotify-Radio/releases/latest";
+/// Newest first, prereleases included (drafts are not shown without a token). Ten is a few RCs and stables back.
+const API_LIST_PATH: &str = "/repos/c4k3ss/GTA-VI-Spotify-Radio/releases?per_page=10";
 const DL_HOST: &str = "github.com";
 /// Release assets are only fetched from here: `<DL_PREFIX><tag>/<asset>`.
 const DL_PREFIX: &str = "/c4k3ss/GTA-VI-Spotify-Radio/releases/download/";
@@ -46,7 +57,12 @@ const MAX_BOOTS: u32 = 4;
 /// How long a new version runs with the station in before it counts as good.
 const CONFIRM_AFTER: Duration = Duration::from_secs(60);
 
+/// The thread started after the station is in (run: confirm, then a check if launch did not do one).
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// The launch check's thread (launch_run; may sit in an `ask` box).
+static LAUNCH: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// Set by launch() when it starts a check (nothing was pending): the probation checks are off for this session.
+static LAUNCH_CHECKED: AtomicBool = AtomicBool::new(false);
 
 /// A release build installed for play: `vi_radio.asi` (wherever its loader takes it from), or a DLL in a `mods` folder
 /// (larp's). The only copies that update (or roll back) themselves; a dev copy loaded by tools/inject.py does not.
@@ -65,11 +81,40 @@ fn aside(me: &Path, what: &str) -> PathBuf {
 }
 fn file_name(me: &Path) -> String { me.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 
-/// `auto_update = false` (any spacing, `#` comments) in `vi_radio.toml`.
-fn opted_out(toml: &str) -> bool {
-    toml.lines().any(|l| {
-        let l: String = l.split('#').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
-        l.eq_ignore_ascii_case("auto_update=false")
+/// An update setting. Ordered from strict to free: an RC goes by the stricter (`min`) of its own and the general one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Mode { Off, Ask, On }
+
+/// The update settings in `vi_radio.toml`: `auto_update` (stable releases, default on) and `auto_update_rc`
+/// (release candidates, default off; never freer than `auto_update`, so `auto_update = off` turns all updates off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Modes { stable: Mode, rc: Mode }
+impl Modes {
+    /// The settings, and the `key = value` lines it did not understand (those keep the default).
+    fn parse(toml: &str) -> (Modes, Vec<String>) {
+        let mut bad = Vec::new();
+        let mut get = |key: &str, default: Mode| match setting(toml, key) {
+            None => default,
+            Some(v) => mode_of(&v).unwrap_or_else(|| { bad.push(format!("{key} = {v}")); default }),
+        };
+        let stable = get("auto_update", Mode::On);
+        let rc = get("auto_update_rc", Mode::Off).min(stable);
+        (Modes { stable, rc }, bad)
+    }
+}
+/// `on` / `ask` / `off`; `true` / `false` (the only values before 0.3.2) are on / off.
+fn mode_of(v: &str) -> Option<Mode> {
+    match v { "on" | "true" => Some(Mode::On), "ask" => Some(Mode::Ask), "off" | "false" => Some(Mode::Off), _ => None }
+}
+/// The value of `key = value` in vi_radio.toml: `#` comments and whitespace dropped, lowercase, one pair of quotes
+/// taken off (`"ask"`); the last line with the key wins.
+fn setting(toml: &str, key: &str) -> Option<String> {
+    toml.lines().rev().find_map(|l| {
+        let l: String = l.split('#').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+        let v = l.strip_prefix(&format!("{key}="))?;
+        let unquoted = v.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+            .or_else(|| v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')));
+        Some(unquoted.unwrap_or(v).to_string())
     })
 }
 
@@ -202,7 +247,7 @@ fn boot_check(dir: &Path, me: &Path, current: &str) -> bool {
 
 /// The game-build check failed: a just-installed version rejecting the build the previous one ran on goes back.
 pub fn on_unsupported() {
-    if !installed() { return; }
+    if !installed() || LAUNCH_CHECKED.load(Ordering::SeqCst) { return; }
     let (dir, me) = (crate::our_dir(), crate::our_path());
     if let Some(st) = pending(&dir, &me, VERSION) {
         roll_back(&dir, &me, st, "does not accept this game build");
@@ -211,7 +256,7 @@ pub fn on_unsupported() {
 
 /// Start-up, after the game is ready and before anything is patched. False = do not patch this session.
 pub fn on_start() -> bool {
-    if !installed() { return true; }
+    if !installed() || LAUNCH_CHECKED.load(Ordering::SeqCst) { return true; }
     start_check(&crate::our_dir(), &crate::our_path(), VERSION)
 }
 fn start_check(dir: &Path, me: &Path, current: &str) -> bool {
@@ -226,32 +271,56 @@ fn start_check(dir: &Path, me: &Path, current: &str) -> bool {
     true
 }
 
-/// After the station is in: the update thread (confirm a new version, then check for a newer one).
+/// The DLL is loaded in a game process (start-up thread, after on_boot): the launch check, unless this version is
+/// still on probation (then run checks after its minute). The decision is made here, before the start-up thread goes
+/// on, so on_start / on_unsupported always see LAUNCH_CHECKED as it will stay.
+pub fn launch() {
+    if !installed() { return; }
+    let (dir, me) = (crate::our_dir(), crate::our_path());
+    if pending(&dir, &me, VERSION).is_some() {
+        log(&format!("update: {VERSION} was just installed; it checks for updates once it has run a minute"));
+        return;
+    }
+    LAUNCH_CHECKED.store(true, Ordering::SeqCst);
+    spawn(&LAUNCH, "vi_radio update check", || {
+        let (dir, me) = (crate::our_dir(), crate::our_path());
+        check_now(&dir, &me, true);
+    });
+}
+
+/// After the station is in: the update thread (confirm a new version, then the check launch did not make).
 pub fn start() {
     if !installed() { return; }
-    let Ok(mut t) = THREAD.lock() else { return };
+    spawn(&THREAD, "vi_radio update", run);
+}
+
+fn spawn(slot: &Mutex<Option<JoinHandle<()>>>, name: &str, f: fn()) {
+    let Ok(mut t) = slot.lock() else { return };
     if t.is_some() { return; }
-    match std::thread::Builder::new().name("vi_radio update".into()).spawn(run) {
+    match std::thread::Builder::new().name(name.into()).spawn(f) {
         Ok(h) => *t = Some(h),
         Err(e) => log(&format!("update: thread spawn failed: {e}")),
     }
 }
 
-/// Unload (vi_link_stop, after QUIT is set): wait for the thread. False = still running (do not unload).
+/// Unload (vi_link_stop, after QUIT is set): wait for both threads (40 s in all). False = one is still running, e.g.
+/// an `ask` box nobody answered (do not unload).
 pub fn stop() -> bool {
-    let h = match THREAD.lock() { Ok(mut t) => t.take(), Err(_) => return false };
-    let Some(h) = h else { return true };
     let t0 = Instant::now();
-    while !h.is_finished() {
-        if t0.elapsed() > Duration::from_secs(40) {
-            log("update: thread did not stop within 40 s");
-            if let Ok(mut t) = THREAD.lock() { *t = Some(h); }
-            return false;
+    [&THREAD, &LAUNCH].into_iter().all(|slot| {
+        let h = match slot.lock() { Ok(mut t) => t.take(), Err(_) => return false };
+        let Some(h) = h else { return true };
+        while !h.is_finished() {
+            if t0.elapsed() > Duration::from_secs(40) {
+                log("update: thread did not stop within 40 s");
+                if let Ok(mut t) = slot.lock() { *t = Some(h); }
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = h.join();
-    true
+        let _ = h.join();
+        true
+    })
 }
 
 fn quit() -> bool { crate::QUIT.load(Ordering::SeqCst) }
@@ -262,14 +331,23 @@ fn run() {
         if quit() { return; }
         std::thread::sleep(Duration::from_millis(200));
     }
+    // checked at launch: nothing was pending then, and an update it installed must keep its state
+    if LAUNCH_CHECKED.load(Ordering::SeqCst) { return; }
     let (dir, me) = (crate::our_dir(), crate::our_path());
     confirm(&dir, &me, VERSION);
-    let st = State::load(&dir);
-    if opted_out(&std::fs::read_to_string(dir.join("vi_radio.toml")).unwrap_or_default()) {
-        log("update: auto_update = false in vi_radio.toml; not checking");
+    check_now(&dir, &me, false); // mid-game: `ask` waits for the next launch
+}
+
+/// Read the settings and check. `interactive` (launch): an update in `ask` mode is asked about.
+fn check_now(dir: &Path, me: &Path, interactive: bool) {
+    let (m, bad) = Modes::parse(&std::fs::read_to_string(dir.join("vi_radio.toml")).unwrap_or_default());
+    for b in bad { log(&format!("update: `{b}` in vi_radio.toml is not on, ask or off; the default is used")); }
+    if m.stable == Mode::Off {
+        log("update: auto_update = off in vi_radio.toml; not checking");
         return;
     }
-    match check_and_apply(&dir, &me, VERSION, st.skip.as_deref()) {
+    let st = State::load(dir);
+    match check(dir, me, VERSION, st.skip.as_deref(), m, interactive) {
         Ok(msg) => log(&format!("update: {msg}")),
         Err(e) => log(&format!("update: check failed ({e}); this version keeps running")),
     }
@@ -284,17 +362,37 @@ fn confirm(dir: &Path, me: &Path, current: &str) {
     log(&format!("update: {current} ran a minute; the previous version's copy is removed"));
 }
 
-struct Release { tag: String, path: String, size: u64, sha256: String }
+/// `rc`: a release candidate (GitHub's prerelease flag, or an `-rc.N` tag even if the flag were missing).
+#[derive(Debug, Clone, PartialEq)]
+struct Release { tag: String, path: String, size: u64, sha256: String, rc: bool }
 
 /// The latest release's tag and its `asset` (vi_radio.asi / vi_radio.dll), from the API's JSON; None = no such asset.
+/// Stable only (this is the default channel), even when this installed build is a manually selected RC.
 fn parse_release(json: &[u8], asset: &str) -> Result<Option<Release>, String> {
     let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| format!("bad JSON: {e}"))?;
+    Ok(release_of(&v, asset)?.filter(|r| !r.rc))
+}
+
+/// The release list (`auto_update_rc` not off): the newest stable release and the newest RC that have `asset`. check
+/// takes only the RC from it: ten entries could all be RCs, so the stable release comes from /latest.
+/// Entries that are drafts, have no version tag, lack the asset or fail its URL / digest checks are passed over.
+fn parse_releases(json: &[u8], asset: &str) -> Result<(Option<Release>, Option<Release>), String> {
+    let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| format!("bad JSON: {e}"))?;
+    let list = v.as_array().ok_or("not a list of releases")?;
+    let (mut stable, mut rc): (Option<Release>, Option<Release>) = (None, None);
+    for r in list.iter().filter_map(|x| release_of(x, asset).ok().flatten()) {
+        let slot = if r.rc { &mut rc } else { &mut stable };
+        if slot.as_ref().is_none_or(|s| newer(&r.tag, &s.tag)) { *slot = Some(r); }
+    }
+    Ok((stable, rc))
+}
+
+/// One release object: its tag and its `asset`. None = a draft, or no such asset.
+fn release_of(v: &serde_json::Value, asset: &str) -> Result<Option<Release>, String> {
     let tag = v["tag_name"].as_str().ok_or("no tag_name")?.to_string();
     let version = parse_version(&tag).ok_or_else(|| format!("tag {tag:?} is not a version"))?;
-    // Auto-update stays on stable releases, even when this installed build is a manually selected RC.
-    if v["prerelease"].as_bool() == Some(true) || v["draft"].as_bool() == Some(true) || matches!(version.3, Stage::Rc(_)) {
-        return Ok(None);
-    }
+    if v["draft"].as_bool() == Some(true) { return Ok(None); }
+    let rc = v["prerelease"].as_bool() == Some(true) || matches!(version.3, Stage::Rc(_));
     let Some(a) = v["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(asset))) else { return Ok(None) };
     let url = a["browser_download_url"].as_str().ok_or("asset without a URL")?;
     // only this repository's own release download for this very tag
@@ -303,7 +401,7 @@ fn parse_release(json: &[u8], asset: &str) -> Result<Option<Release>, String> {
     let size = a["size"].as_u64().ok_or("asset without a size")?;
     let sha256 = a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).ok_or("asset without a SHA-256 digest")?;
     if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("bad SHA-256 digest".into()); }
-    Ok(Some(Release { path: want[8 + DL_HOST.len()..].to_string(), tag, size, sha256: sha256.to_ascii_lowercase() }))
+    Ok(Some(Release { path: want[8 + DL_HOST.len()..].to_string(), tag, size, sha256: sha256.to_ascii_lowercase(), rc }))
 }
 
 /// The download must match GitHub's size and SHA-256 and be an x64 DLL.
@@ -392,16 +490,142 @@ fn imports_resolve(data: &[u8]) -> Result<(), String> {
     Err(bad())
 }
 
-/// One check: a newer release's DLL is downloaded, verified and put in place of `me` (the old one kept as
-/// `<name>.old`). Returns what happened.
-fn check_and_apply(dir: &Path, me: &Path, current: &str, skip: Option<&str>) -> Result<String, String> {
-    let json = unsafe { http_get(API_HOST, API_PATH, "application/vnd.github+json", MAX_JSON)? };
+/// The updates to take, newest first: the stable release and the RC whose setting is not off, newer than `current` and
+/// not rolled back once (`skip`), each with its setting. The first one taken (installed, or a Yes) ends the check; a No
+/// to an RC still leaves the stable release.
+fn choose(stable: Option<Release>, rc: Option<Release>, current: &str, skip: Option<&str>, m: Modes) -> Vec<(Release, Mode)> {
+    // an RC not newer than the stable release is a test of what is already out: never offered
+    let rc = rc.filter(|r| stable.as_ref().is_none_or(|s| newer(&r.tag, &s.tag)));
+    let mut v: Vec<(Release, Mode)> = [(stable, m.stable), (rc, m.rc)].into_iter()
+        .filter_map(|(r, mode)| r.map(|r| (r, mode)))
+        .filter(|(r, mode)| *mode != Mode::Off && newer(&r.tag, current)
+                && !skip.is_some_and(|s| parse_version(s) == parse_version(&r.tag)))
+        .collect();
+    v.sort_by(|a, b| parse_version(&b.0.tag).cmp(&parse_version(&a.0.tag)));
+    v
+}
+
+/// One check: the release to take (see choose) is downloaded, verified and put in place of `me` (the old one kept as
+/// `<name>.old`); in `ask` mode only after a Yes, and only when `interactive`. Returns what happened.
+fn check(dir: &Path, me: &Path, current: &str, skip: Option<&str>, m: Modes, interactive: bool) -> Result<String, String> {
     let asset = asset_for(me);
-    let Some(rel) = parse_release(&json, asset)? else { return Ok(format!("the latest release has no {asset}; staying on {current}")) };
-    if !newer(&rel.tag, current) { return Ok(format!("up to date ({current}, latest release {})", rel.tag)); }
-    if skip.is_some_and(|s| parse_version(s) == parse_version(&rel.tag)) {
-        return Ok(format!("{} is out but was rolled back once; staying on {current}", rel.tag));
+    // the stable release always from /latest (the list may hold only RCs); the list only for the newest RC
+    let json = unsafe { http_get(API_HOST, API_PATH, "application/vnd.github+json", MAX_JSON)? };
+    let stable = parse_release(&json, asset)?;
+    let rc = if m.rc == Mode::Off { None } else {
+        // optional: a failed RC lookup still leaves the stable release
+        match unsafe { http_get(API_HOST, API_LIST_PATH, "application/vnd.github+json", MAX_JSON) }
+            .and_then(|json| parse_releases(&json, asset)) {
+            Ok((_, rc)) => rc,
+            Err(e) => { log(&format!("update: release candidates not checked ({e})")); None }
+        }
+    };
+    let seen = format!("latest release {}{}", stable.as_ref().map_or_else(|| format!("(none with {asset})"), |r| r.tag.clone()),
+                       rc.as_ref().map_or(String::new(), |r| format!(", newest release candidate {}", r.tag)));
+    if let Some(s) = skip {
+        if [&stable, &rc].iter().any(|r| r.as_ref().is_some_and(|r| parse_version(&r.tag) == parse_version(s) && newer(&r.tag, current))) {
+            log(&format!("update: {s} is out but was rolled back once; it is not taken again"));
+        }
     }
+    let todo = choose(stable, rc, current, skip, m);
+    if todo.is_empty() { return Ok(format!("up to date ({current}; {seen})")); }
+    for (rel, mode) in todo {
+        let what = if rel.rc { "release candidate" } else { "release" };
+        if quit() { return Err("stopping".into()); } // unloading: no box (it would hold the unload up)
+        if mode == Mode::Ask {
+            if !interactive { log(&format!("update: {what} {} is out; you are asked at the next game start", rel.tag)); continue; }
+            if !ask_user(me, &rel, current) { log(&format!("update: {what} {} is out; not now (asked again at the next game start)", rel.tag)); continue; }
+        }
+        let r = apply(dir, me, current, &rel);
+        if mode == Mode::Ask && !quit() {
+            // this build's file: moved aside by a successful install (or by one that could not put it back)
+            let old = aside(me, "old");
+            let dll = if r.is_ok() || !me.exists() { old.as_path() } else { me };
+            match &r {
+                Ok(_) => tell_user(dll, &format!("{} is installed. Restart the game to use it.", shown(&rel.tag)), false),
+                Err(e) => tell_user(dll, &format!("The update to {} did not work ({e}).\n\n{} keeps running.", shown(&rel.tag), shown(current)), true),
+            }
+        }
+        return r;
+    }
+    Ok(format!("nothing installed ({current}; {seen})"))
+}
+
+/// `v1.2.3` whether or not the tag / version has the `v`.
+fn shown(v: &str) -> String { format!("v{}", v.trim_start_matches('v')) }
+
+/// The `ask` box: Yes = update. `dll`: this build's file (message_box).
+fn ask_user(dll: &Path, rel: &Release, current: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO};
+    let rc = if rel.rc { "\n\nIt is a release candidate: a test version before the next release." } else { "" };
+    let text = format!("GTA VI Spotify Radio {} is out (you have {}).{rc}\n\nUpdate now? It is downloaded now and takes \
+                        effect the next time you start the game.", shown(&rel.tag), shown(current));
+    message_box(dll, &text, MB_YESNO | MB_ICONQUESTION) == IDYES
+}
+fn tell_user(dll: &Path, text: &str, warn: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_ICONWARNING, MB_OK};
+    message_box(dll, text, MB_OK | if warn { MB_ICONWARNING } else { MB_ICONINFORMATION });
+}
+/// A box shown by a helper process (rundll32 running vi_box of `dll`), not in the game's process: a box of the game's
+/// process, closed, brought larp's hidden "Americas" window up (white, over the game) and lent larp's window title its
+/// caption (2026-12-12). `dll` must be this build's file: after an install that is `<me>.old`, `<me>` being the new one.
+/// Waits for the button pressed (its id); 0 when the box could not be shown or the DLL unloads meanwhile (box closed).
+fn message_box(dll: &Path, text: &str, style: u32) -> i32 {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    // rundll32 would show an error box of its own for a missing file
+    if !dll.is_file() { log(&format!("update: the box could not be shown ({} is missing)", dll.display())); return 0; }
+    let rundll = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32").join("rundll32.exe");
+    let args = format!("\"{}\",vi_box {} {style} {}", dll.display(), std::process::id(), hex(text));
+    let mut child = match Command::new(&rundll).raw_arg(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(c) => c,
+        Err(e) => { log(&format!("update: the box could not be shown ({e})")); return 0; }
+    };
+    // the game has the focus: let the box take it
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id()); }
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.code().unwrap_or(0),
+            Ok(None) => {}
+            Err(_) => return 0,
+        }
+        if quit() { let _ = child.kill(); let _ = child.wait(); return 0; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+fn hex(s: &str) -> String { s.bytes().map(|b| format!("{b:02x}")).collect() }
+fn unhex(s: &str) -> Option<String> {
+    if s.len() % 2 != 0 { return None; }
+    let bytes = (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// rundll32 entry (the box's helper process, see message_box; lib.rs keeps the mod idle there): `<game pid> <style>
+/// <text as hex UTF-8>`. Exits with the button pressed, or 0 when the game ends first.
+#[no_mangle]
+pub unsafe extern "system" fn vi_box(_hwnd: usize, _hinst: usize, cmd: *const u8, _show: i32) {
+    use windows_sys::Win32::System::Threading::{ExitProcess, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_SETFOREGROUND, MB_TOPMOST};
+    if cmd.is_null() { return; }
+    let line = std::ffi::CStr::from_ptr(cmd as *const std::ffi::c_char).to_string_lossy().into_owned();
+    let mut it = line.split_whitespace();
+    let pid = it.next().and_then(|s| s.parse::<u32>().ok());
+    let style = it.next().and_then(|s| s.parse::<u32>().ok());
+    let (Some(pid), Some(style), Some(text)) = (pid, style, it.next().and_then(unhex)) else { return };
+    let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+    if h.is_null() { ExitProcess(0); } // the game is gone already
+    let h = h as usize;
+    if std::thread::Builder::new().spawn(move || unsafe { WaitForSingleObject(h as _, INFINITE); ExitProcess(0); }).is_err() {
+        ExitProcess(0); // without a watcher the box could outlive the game; do not panic across this FFI entry
+    }
+    let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (text, caption) = (w(&text), w("GTA VI Spotify Radio"));
+    let r = MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), style | MB_TOPMOST | MB_SETFOREGROUND);
+    ExitProcess(r as u32);
+}
+
+/// Download `rel`, check it (size, SHA-256, x64 DLL, imports) and put it in place of `me`.
+fn apply(dir: &Path, me: &Path, current: &str, rel: &Release) -> Result<String, String> {
     if rel.size as usize > MAX_DLL { return Err(format!("{} is {} bytes, too big", rel.tag, rel.size)); }
     let data = unsafe { http_get(DL_HOST, &rel.path, "application/octet-stream", MAX_DLL)? };
     verify(&rel, &data)?;
@@ -507,14 +731,100 @@ mod tests {
         assert!(parse_version("0.3.2-rc.1").is_some());
     }
 
+    fn modes(toml: &str) -> Modes { Modes::parse(toml).0 }
+    const fn m(stable: Mode, rc: Mode) -> Modes { Modes { stable, rc } }
+
     #[test]
-    fn opt_out() {
-        assert!(opted_out("auto_update = false\n"));
-        assert!(opted_out("# settings\n  auto_update=false   # no updates\n"));
-        assert!(opted_out("AUTO_UPDATE = FALSE"));
-        assert!(!opted_out("auto_update = true\n"));
-        assert!(!opted_out("# auto_update = false\n"));
-        assert!(!opted_out(""));
+    fn box_text_survives_the_command_line() {
+        let t = "GTA VI Spotify Radio v0.3.2-rc.2 is out (you have v0.3.2-rc.1).\n\nÜpdate \"now\"? 100% ✓";
+        let h = hex(t);
+        assert!(h.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(unhex(&h).as_deref(), Some(t));
+        assert_eq!(unhex("4"), None);
+        assert_eq!(unhex("zz"), None);
+        assert_eq!(unhex("c3"), None); // cut in a UTF-8 sequence
+    }
+    #[test]
+    fn settings() {
+        use Mode::*;
+        // the old opt-out keeps working, with comments, spacing and case as before
+        assert_eq!(modes("auto_update = false\n"), m(Off, Off));
+        assert_eq!(modes("# settings\n  auto_update=false   # no updates\n"), m(Off, Off));
+        assert_eq!(modes("AUTO_UPDATE = FALSE"), m(Off, Off));
+        assert_eq!(modes("auto_update = true\n"), m(On, Off));
+        assert_eq!(modes("# auto_update = false\n"), m(On, Off));
+        // defaults: stable releases on, release candidates off
+        assert_eq!(modes(""), m(On, Off));
+        assert_eq!(modes("auto_update = ask"), m(Ask, Off));
+        assert_eq!(modes("auto_update = \"ask\""), m(Ask, Off));
+        assert_eq!(modes("auto_update = 'off'"), m(Off, Off));
+        assert_eq!(modes("auto_update_rc = on"), m(On, On));
+        assert_eq!(modes("auto_update_rc = ask\nauto_update = on"), m(On, Ask));
+        // an RC goes by the stricter of the two: off turns everything off
+        assert_eq!(modes("auto_update = ask\nauto_update_rc = on"), m(Ask, Ask));
+        assert_eq!(modes("auto_update = off\nauto_update_rc = on"), m(Off, Off));
+        // the last line wins; a value it does not know keeps the default and is reported
+        assert_eq!(modes("auto_update = off\nauto_update = on"), m(On, Off));
+        let (got, bad) = Modes::parse("auto_update = maybe\nauto_update_rc = yes");
+        assert_eq!(got, m(On, Off));
+        assert_eq!(bad, vec!["auto_update = maybe".to_string(), "auto_update_rc = yes".to_string()]);
+        // another key that starts the same is another setting
+        assert_eq!(modes("auto_update_rc = on\nauto_updates = off"), m(On, On));
+    }
+
+    fn rel(tag: &str, rc: bool) -> Release {
+        Release { tag: tag.into(), path: String::new(), size: 1, sha256: String::new(), rc }
+    }
+
+    #[test]
+    fn choosing_an_update() {
+        use Mode::*;
+        let s = || Some(rel("v0.3.2", false));
+        let r = || Some(rel("v0.3.3-rc.1", true));
+        let tags = |x: Vec<(Release, Mode)>| x.into_iter().map(|(r, mode)| (r.tag, mode)).collect::<Vec<_>>();
+        let t = |s: &str, mode: Mode| (s.to_string(), mode);
+        // the ones whose setting allows them, newest first, each with its setting
+        assert_eq!(tags(choose(s(), r(), "0.3.1", None, m(On, Off))), vec![t("v0.3.2", On)]);
+        assert_eq!(tags(choose(s(), r(), "0.3.1", None, m(On, Ask))), vec![t("v0.3.3-rc.1", Ask), t("v0.3.2", On)]);
+        assert_eq!(tags(choose(s(), r(), "0.3.1", None, m(Ask, Ask))), vec![t("v0.3.3-rc.1", Ask), t("v0.3.2", Ask)]);
+        assert_eq!(tags(choose(s(), r(), "0.3.1", None, m(Off, Off))), vec![]);
+        // nothing newer than what runs; an RC user gets the stable release of that version
+        assert_eq!(tags(choose(s(), r(), "0.3.3-rc.1", None, m(On, On))), vec![]);
+        assert_eq!(tags(choose(Some(rel("v0.3.3", false)), r(), "0.3.3-rc.1", None, m(On, Off))), vec![t("v0.3.3", On)]);
+        // a version rolled back once is never taken again; the other one still can be
+        assert_eq!(tags(choose(s(), r(), "0.3.1", Some("v0.3.3-rc.1"), m(On, On))), vec![t("v0.3.2", On)]);
+        assert_eq!(tags(choose(s(), None, "0.3.1", Some("0.3.2"), m(On, On))), vec![]);
+        // an RC older than the stable release is never offered, not even after a No to the stable one
+        assert_eq!(tags(choose(Some(rel("v0.3.3", false)), Some(rel("v0.3.3-rc.2", true)), "0.3.1", None, m(Ask, Ask))),
+                   vec![t("v0.3.3", Ask)]);
+        assert_eq!(tags(choose(None, r(), "0.3.1", None, m(On, Ask))), vec![t("v0.3.3-rc.1", Ask)]);
+    }
+
+    fn list_entry(tag: &str, prerelease: bool, draft: bool, asset: &str) -> String {
+        let d = format!("sha256:{}", "ab".repeat(32));
+        format!(r#"{{"tag_name":"{tag}","prerelease":{prerelease},"draft":{draft},"assets":[{{"name":"vi_radio.asi",
+            "browser_download_url":"https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/{tag}/{asset}","size":1,"digest":"{d}"}}]}}"#)
+    }
+
+    #[test]
+    fn release_list_parsing() {
+        let list = format!("[{}]", [
+            list_entry("v0.4.0-rc.1", false, true, "vi_radio.asi"),  // a draft: never
+            list_entry("v0.3.3-rc.2", true, false, "vi_radio.dll"),  // URL of another asset: passed over
+            list_entry("nightly", true, false, "vi_radio.asi"),      // not a version: passed over
+            list_entry("v0.3.3-rc.1", true, false, "vi_radio.asi"),
+            list_entry("v0.3.2", false, false, "vi_radio.asi"),
+            list_entry("v0.3.2-rc.9", false, false, "vi_radio.asi"), // an RC tag without the flag is still an RC
+            list_entry("v0.3.1", false, false, "vi_radio.asi"),
+        ].join(","));
+        let (stable, rc) = parse_releases(list.as_bytes(), ASSET_ASI).unwrap();
+        assert_eq!((stable.as_ref().map(|r| (r.tag.as_str(), r.rc)), rc.as_ref().map(|r| (r.tag.as_str(), r.rc))),
+                   (Some(("v0.3.2", false)), Some(("v0.3.3-rc.1", true))));
+        assert_eq!(stable.unwrap().path, "/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.2/vi_radio.asi");
+        // no .dll assets in it: nothing for a vi_radio.dll copy
+        assert_eq!(parse_releases(list.as_bytes(), ASSET_DLL).unwrap(), (None, None));
+        assert!(parse_releases(br#"{"message":"rate limited"}"#, ASSET_ASI).is_err());
+        assert_eq!(parse_releases(b"[]", ASSET_ASI).unwrap(), (None, None));
     }
 
     #[test]
@@ -606,7 +916,7 @@ mod tests {
     #[test]
     fn verify_checks_everything() {
         let d = fake_dll(4096);
-        let rel = |size: u64, sha: String| Release { tag: "v9.9.9".into(), path: String::new(), size, sha256: sha };
+        let rel = |size: u64, sha: String| Release { tag: "v9.9.9".into(), path: String::new(), size, sha256: sha, rc: false };
         let sha = format!("{:x}", Sha256::digest(&d));
         assert!(verify(&rel(4096, sha.clone()), &d).is_ok());
         assert!(verify(&rel(4095, sha.clone()), &d).is_err());
@@ -792,7 +1102,16 @@ mod tests {
         println!("downloaded {} bytes, digest matches", data.len());
     }
 
-    /// A loaded DLL can be renamed aside and replaced (what check_and_apply does to the running copy).
+    /// Network: the real release list parses, within MAX_JSON. `cargo test --release -- --ignored live`
+    #[test]
+    #[ignore]
+    fn live_release_list() {
+        let json = unsafe { http_get(API_HOST, API_LIST_PATH, "application/vnd.github+json", MAX_JSON) }.unwrap();
+        let (stable, rc) = parse_releases(&json, ASSET_ASI).unwrap();
+        println!("{} bytes; newest stable {:?}, newest RC {:?}", json.len(), stable.map(|r| r.tag), rc.map(|r| r.tag));
+    }
+
+    /// A loaded DLL can be renamed aside and replaced (what apply does to the running copy).
     #[test]
     #[ignore]
     fn live_swap_of_loaded_dll() {
