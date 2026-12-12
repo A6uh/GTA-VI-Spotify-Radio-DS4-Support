@@ -10,7 +10,8 @@
 //! - mixer tick: u32 at `[image+0xa924088] + 0x1548` (187.5/s = 48000 / 256).
 //! Our hook runs the game's GenerateFrame, and for wave players of our station overwrites what it wrote with 256 frames
 //! of Spotify from a ring (filled by the capture thread, beat.rs). All wave players of the station in one tick get the
-//! same block (built once per tick). With nothing queued they get silence, never the carrier's song. Each wave player's
+//! same block (built once per tick), except the outgoing one while the carrier's next song starts (MUTE_WP), which gets
+//! silence. With nothing queued they get silence, never the carrier's song. Each wave player's
 //! copy is raised by its song's headroom (+0xec, see WP_HEADROOM), which the game takes off again later.
 //!
 //! The carrier: our station needs a real music stream for the game to run wave players for it, so the music guard
@@ -108,7 +109,142 @@ pub static SKIPS: AtomicU64 = AtomicU64::new(0);
 pub static SPINS_LOST: AtomicU64 = AtomicU64::new(0);
 pub static GATED: AtomicU64 = AtomicU64::new(0);
 
+/// Diagnostics for "louder for half a second, mid-song" (2026-12-12): more than one wave player of our station in one
+/// mixer tick. Each gets the same block, so the copies add up (in step: +6 dB for two at one level); vi_radio.log had
+/// 0.05-0.43 s of such ticks every minute or two. Logged per episode (a run of such ticks, see take_overlap): its length,
+/// the players' song headroom (different = the carrier's song changing, the same = another radio of the station) and
+/// the game's own peak in each before our block went in. Counted per tick by the tick's builder (close_tick).
+/// The cause (VODKA session 2026-12-13, 10 of 11 episodes, the user heard one as it was logged): the carrier's next song
+/// starts 0.09-0.18 s before the last one stops, and both got our audio. Since then the outgoing one gets silence (MUTE).
+pub static OVERLAP_TICKS: AtomicU64 = AtomicU64::new(0);
+/// The outgoing wave player of a carrier song change: it gets silence instead of our block until it stops. Set by the
+/// tick's builder (close_tick) from the tick before: exactly two wave players of ours with different songs (headroom),
+/// one of them the one that played alone before. Two of the same song (another radio of the station) both keep ours.
+static MUTE_WP: AtomicUsize = AtomicUsize::new(0);
+/// The wave player of the last tick that had exactly one of ours (0 after a tick with none of ours in between).
+static SOLO_WP: AtomicUsize = AtomicUsize::new(0);
+/// Blocks of silence given to an outgoing wave player (MUTE_WP), for the stats line.
+pub static MUTED: AtomicU64 = AtomicU64::new(0);
+static TICK_N: AtomicU32 = AtomicU32::new(0);   // our wave players in the tick being counted
+static TICK_AT: AtomicU32 = AtomicU32::new(0);  // that tick
+static TICK_WP: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]; // its first two: wave player,
+static TICK_H: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];      // headroom (f32 bits),
+static TICK_PK: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];     // the game's own peak (f32 bits)
+struct Episode { len: u32, max_n: u32, muted: u32, wp: [usize; 2], h: [u32; 2], pk: [f32; 2] }
+struct EpCell(UnsafeCell<Episode>); // the builders' only (one per tick, ordered by CLOCK)
+unsafe impl Sync for EpCell {}
+static EPISODE: EpCell = EpCell(UnsafeCell::new(Episode { len: 0, max_n: 0, muted: 0, wp: [0; 2], h: [0; 2], pk: [0.0; 2] }));
+static EP_LOCK: AtomicBool = AtomicBool::new(false); // close_tick: EPISODE and TICK_AT/TICK_N's reset
+/// Ticks seen out of order: a builder that found EP_LOCK taken, or a wave player registering after a newer tick's builder
+/// closed its tick (including a tick change during registration). Not expected: if it isn't 0, the counts can be off.
+pub static OUT_OF_ORDER: AtomicU64 = AtomicU64::new(0);
+/// The last finished episode, for the link thread: a seqlock (DONE_SEQ odd while finish() writes, +2 per episode).
+static DONE_SEQ: AtomicU32 = AtomicU32::new(0);
+static DONE_LEN: AtomicU32 = AtomicU32::new(0);
+static DONE_N: AtomicU32 = AtomicU32::new(0);
+static DONE_H: AtomicU64 = AtomicU64::new(0);   // h0 << 32 | h1
+static DONE_PK: AtomicU64 = AtomicU64::new(0);  // pk0 << 32 | pk1
+static DONE_HOW: AtomicU32 = AtomicU32::new(0); // after it: 0 none of ours, 1/2 the first/second played on, 3 another, 4 the same twice
+static DONE_MUTED: AtomicU32 = AtomicU32::new(0); // its ticks with the outgoing one silenced (MUTE_WP)
+static TAKEN: AtomicU32 = AtomicU32::new(0);    // link thread: the last DONE_SEQ logged
+
 #[inline] fn f(bits: &AtomicU32) -> f32 { f32::from_bits(bits.load(Ordering::Relaxed)) }
+
+/// The tick's builder, before its block: count the tick before (TICK_*) into the episode, and finish the episode when
+/// that tick had one wave player of ours or less, or nothing of ours ran since. EP_LOCK: a builder still in here when
+/// the next tick's starts (not expected: the mixer finishes a tick first) makes that one skip, its count goes on.
+unsafe fn close_tick(tick: u32) {
+    if EP_LOCK.swap(true, Ordering::Acquire) { OUT_OF_ORDER.fetch_add(1, Ordering::Relaxed); return; }
+    close_locked(tick);
+    EP_LOCK.store(false, Ordering::Release);
+}
+unsafe fn close_locked(tick: u32) {
+    let at = TICK_AT.swap(tick, Ordering::Relaxed);
+    let n = TICK_N.swap(0, Ordering::Relaxed);
+    let gap = tick.wrapping_sub(at) > 1;
+    let ep = &mut *EPISODE.0.get();
+    let wp = [TICK_WP[0].load(Ordering::Relaxed), TICK_WP[1].load(Ordering::Relaxed)];
+    let h = [TICK_H[0].load(Ordering::Relaxed), TICK_H[1].load(Ordering::Relaxed)];
+    // the closed tick's outgoing wave player, if any; then the one for this tick (from the closed tick: it is the one
+    // just before this one unless nothing of ours ran in between)
+    let was = MUTE_WP.load(Ordering::Relaxed);
+    MUTE_WP.store(outgoing(n, wp, h, SOLO_WP.load(Ordering::Relaxed), gap), Ordering::Relaxed);
+    if gap { SOLO_WP.store(0, Ordering::Relaxed); } else if n == 1 { SOLO_WP.store(wp[0], Ordering::Relaxed); }
+    if n >= 2 {
+        OVERLAP_TICKS.fetch_add(1, Ordering::Relaxed);
+        let pk = [f(&TICK_PK[0]), f(&TICK_PK[1])];
+        if ep.len == 0 {
+            *ep = Episode { len: 0, max_n: n, muted: 0, wp, h, pk };
+        } else {
+            ep.max_n = ep.max_n.max(n);
+            for i in 0..2 { for j in 0..2 { if wp[i] == ep.wp[j] { ep.pk[j] = ep.pk[j].max(pk[i]); } } }
+        }
+        if was != 0 && (wp[0] == was || wp[1] == was) { ep.muted += 1; }
+        ep.len += 1;
+        if gap { finish(ep, 0); }
+    } else if ep.len > 0 {
+        // the tick after the episode (what came later, a gap, does not change who played on in it)
+        let how = if n == 0 { 0 } else if wp[0] == ep.wp[0] { 1 } else if wp[0] == ep.wp[1] { 2 } else { 3 };
+        finish(ep, how);
+    }
+}
+/// Publish the episode: DONE_SEQ is odd while the fields are being written (a seqlock; take_overlap reads again).
+fn finish(ep: &mut Episode, how: u32) {
+    DONE_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Release);
+    DONE_LEN.store(ep.len, Ordering::Relaxed);
+    DONE_N.store(ep.max_n, Ordering::Relaxed);
+    DONE_H.store((ep.h[0] as u64) << 32 | ep.h[1] as u64, Ordering::Relaxed);
+    DONE_PK.store((ep.pk[0].to_bits() as u64) << 32 | ep.pk[1].to_bits() as u64, Ordering::Relaxed);
+    DONE_HOW.store(if ep.wp[0] == ep.wp[1] { 4 } else { how }, Ordering::Relaxed);
+    DONE_MUTED.store(ep.muted, Ordering::Relaxed);
+    DONE_SEQ.fetch_add(1, Ordering::Release);
+    ep.len = 0;
+}
+
+/// The wave player that gets silence in the next tick, from the tick before it (`gap`: nothing of ours ran in between):
+/// with exactly two of ours (`wp`, their headroom `hb` as f32 bits), of different songs, the one that had been playing
+/// alone (`solo`) is the carrier's outgoing song. Anything else (the same song twice = another radio of the station, a
+/// headroom that is not one, more than two, or neither of them the one from before) keeps our audio in all of them.
+fn outgoing(n: u32, wp: [usize; 2], hb: [u32; 2], solo: usize, gap: bool) -> usize {
+    let real = |b: u32| { let h = f32::from_bits(b); h.is_finite() && h.abs() <= HEADROOM_MAX };
+    if gap || n != 2 || solo == 0 || wp[0] == wp[1] || hb[0] == hb[1] || !real(hb[0]) || !real(hb[1]) { return 0; }
+    if wp[0] == solo { wp[0] } else if wp[1] == solo { wp[1] } else { 0 }
+}
+
+/// Link thread: the overlap episode finished since the last call, as a log line.
+pub fn take_overlap() -> Option<String> {
+    let last = TAKEN.load(Ordering::Relaxed);
+    let (mut seq, mut len, mut n, mut h, mut pk, mut how, mut muted) = (0, 0, 0, 0, 0, 0, 0);
+    let mut read = false;
+    for _ in 0..100 {
+        seq = DONE_SEQ.load(Ordering::Acquire);
+        if seq == last { return None; }
+        if seq & 1 != 0 { std::hint::spin_loop(); continue; }
+        len = DONE_LEN.load(Ordering::Relaxed);
+        n = DONE_N.load(Ordering::Relaxed);
+        h = DONE_H.load(Ordering::Relaxed);
+        pk = DONE_PK.load(Ordering::Relaxed);
+        how = DONE_HOW.load(Ordering::Relaxed);
+        muted = DONE_MUTED.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if DONE_SEQ.load(Ordering::Relaxed) == seq { read = true; break; }
+    }
+    if !read { return None; } // being written all along: the next call
+    TAKEN.store(seq, Ordering::Relaxed);
+    let db = |b: u64| f32::from_bits(b as u32);
+    let (h0, h1, p0, p1) = (db(h >> 32), db(h), db(pk >> 32), db(pk));
+    let what = if h0.to_bits() == h1.to_bits() { "the same song" } else { "different songs" };
+    let after = match how {
+        1 => "the first played on", 2 => "the second played on", 3 => "another one played on",
+        4 => "one wave player twice in a tick", _ => "none of ours after it",
+    };
+    let more = (seq.wrapping_sub(last) / 2).saturating_sub(1); // two steps per episode
+    Some(format!("{n} wave players of the station for {len} ticks ({:.2} s): {what}, headroom {h0:+.2} / {h1:+.2} dB, the game's own peak {p0:.3} / {p1:.3}; {after}{}{}",
+        len as f64 * FRAMES as f64 / SR,
+        if muted > 0 { format!("; the outgoing one got silence in {muted} of them") } else { String::new() },
+        if more > 0 { format!(" ({more} more not shown)") } else { String::new() }))
+}
 
 pub fn installed() -> bool { INSTALLED.load(Ordering::SeqCst) }
 pub fn feeding() -> bool { FEED.load(Ordering::Relaxed) }
@@ -217,6 +353,7 @@ unsafe fn replace(wp: usize) {
     let old = CLOCK.load(Ordering::Acquire);
     let mut lost = false;
     if old != tick && CLOCK.compare_exchange(old, tick, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        close_tick(tick);
         build(&mut (*cell)[par]);
         READY.store(tick, Ordering::Release);
     } else {
@@ -229,15 +366,41 @@ unsafe fn replace(wp: usize) {
             std::hint::spin_loop();
         }
     }
-    let blk: &[f32; FRAMES * 3] = if lost { &SILENT } else { &(*cell)[par] };
+    // the carrier's outgoing song (MUTE_WP, set by this tick's builder before READY): silence, so our audio is not
+    // heard twice while the next song starts
+    let muted = !lost && wp == MUTE_WP.load(Ordering::Relaxed);
+    if muted { MUTED.fetch_add(1, Ordering::Relaxed); }
+    let blk: &[f32; FRAMES * 3] = if lost || muted { &SILENT } else { &(*cell)[par] };
     // the game will play this wave player at -headroom: raise our block by it (per wave player: two of the station's
     // can overlap at a song change, each with its own song's headroom)
     let h = core::ptr::read_unaligned((wp + WP_HEADROOM) as *const f32);
     let hg = if h.is_finite() && h.abs() <= HEADROOM_MAX {
-        CARRIER_DB.store(h.to_bits(), Ordering::Relaxed);
+        if !muted { CARRIER_DB.store(h.to_bits(), Ordering::Relaxed); }
         10f32.powf(h / 20.0)
     } else { 1.0 };
     let ch = (core::ptr::read_unaligned((wp + WP_CHANNELS) as *const u16) as usize).min(8);
+    // diagnostics (OVERLAP_TICKS): this wave player in this tick, and the game's own peak in its first channel
+    let mut pk = 0f32;
+    if let Some(slot) = (0..ch).map(|i| core::ptr::read_unaligned((wp + WP_SLOTS + 2 * i) as *const u16)).find(|&s| s != 0xffff) {
+        let src = (ob + slot as usize * 0x400) as *const f32;
+        for k in 0..FRAMES { pk = pk.max((*src.add(k)).abs()); }
+    }
+    // not a wave player that gave up waiting (lost): its builder may not have closed the tick before yet; nor one whose
+    // tick a newer tick's builder already closed (counted, see OUT_OF_ORDER)
+    let late = !lost && TICK_AT.load(Ordering::Relaxed) != tick;
+    if late { OUT_OF_ORDER.fetch_add(1, Ordering::Relaxed); }
+    let i = if lost || late { usize::MAX } else { TICK_N.fetch_add(1, Ordering::Relaxed) as usize };
+    if i < 2 {
+        TICK_WP[i].store(wp, Ordering::Relaxed);
+        TICK_H[i].store(h.to_bits(), Ordering::Relaxed);
+        TICK_PK[i].store(pk.to_bits(), Ordering::Relaxed);
+    }
+    // A newer builder can close the tick between the check above and these stores. We cannot retract the
+    // registration after its reset, but must flag the session even when the builders never held EP_LOCK together.
+    // CLOCK also catches an older builder resuming close_tick after a newer builder already finished it.
+    if !lost && !late && (TICK_AT.load(Ordering::Relaxed) != tick || CLOCK.load(Ordering::Relaxed) != tick) {
+        OUT_OF_ORDER.fetch_add(1, Ordering::Relaxed);
+    }
     for i in 0..ch {
         let slot = core::ptr::read_unaligned((wp + WP_SLOTS + 2 * i) as *const u16);
         if slot == 0xffff { continue; }
@@ -325,10 +488,11 @@ pub unsafe extern "system" fn vi_inject_gain(p: *const u64) -> u32 {
 }
 
 pub fn stats() -> String {
-    format!("calls {} hits {} blocks {} underruns {} skips {} lost {} gated {} queued {:.0} ms local-file gain {:+.1} dB",
+    format!("calls {} hits {} blocks {} underruns {} skips {} lost {} gated {} queued {:.0} ms local-file gain {:+.1} dB overlap {} ticks ({} out of order) muted {}",
         CALLS.load(Ordering::Relaxed), HITS.load(Ordering::Relaxed), BLOCKS.load(Ordering::Relaxed), UNDERRUNS.load(Ordering::Relaxed),
         SKIPS.load(Ordering::Relaxed), SPINS_LOST.load(Ordering::Relaxed), GATED.load(Ordering::Relaxed),
-        QUEUED.load(Ordering::Relaxed) as f64 * 1000.0 / SR, f(&NORM_DB))
+        QUEUED.load(Ordering::Relaxed) as f64 * 1000.0 / SR, f(&NORM_DB), OVERLAP_TICKS.load(Ordering::Relaxed),
+        OUT_OF_ORDER.load(Ordering::Relaxed), MUTED.load(Ordering::Relaxed))
 }
 
 // ---- Spotify's own output (runs on the link thread; COM initialized there) ----
@@ -549,6 +713,60 @@ fn parse_saved(t: &str) -> (f32, bool) {
 #[cfg(test)]
 mod tests {
     use super::{parse_saved, saved_owner};
+
+    #[test]
+    fn overlap_episodes_are_logged() {
+        use super::*;
+        let reg = |wp: usize, h: f32, pk: f32| {
+            let i = TICK_N.fetch_add(1, Ordering::Relaxed) as usize;
+            if i < 2 { TICK_WP[i].store(wp, Ordering::Relaxed); TICK_H[i].store(h.to_bits(), Ordering::Relaxed); TICK_PK[i].store(pk.to_bits(), Ordering::Relaxed); }
+        };
+        unsafe {
+            close_tick(100); reg(1, 2.67, 0.5);                    // one wave player
+            close_tick(101); reg(1, 2.67, 0.01); reg(2, 2.16, 0.6); // the carrier's next song starts
+            close_tick(102); reg(1, 2.67, 0.0); reg(2, 2.16, 0.7);
+            close_tick(103); reg(2, 2.16, 0.7);                    // the new song alone
+            close_tick(104); reg(2, 2.16, 0.7);
+            let s = take_overlap().unwrap();
+            assert!(s.starts_with("2 wave players of the station for 2 ticks (0.01 s): different songs, headroom +2.67 / +2.16 dB, the game's own peak 0.010 / 0.700; the second played on"), "{s}");
+            // the outgoing song (1) got silence from the episode's second tick on (the first is only known after it)
+            assert!(s.ends_with("; the outgoing one got silence in 1 of them"), "{s}");
+            assert_eq!(MUTE_WP.load(Ordering::Relaxed), 0, "the new song alone: nobody silenced");
+            assert_eq!(SOLO_WP.load(Ordering::Relaxed), 2);
+            assert!(take_overlap().is_none());
+            // the same song twice (another radio), then nothing of ours for a while
+            close_tick(105); reg(2, 2.16, 0.7); reg(3, 2.16, 0.2);
+            close_tick(106);
+            close_tick(300);
+            let s = take_overlap().unwrap();
+            assert!(s.contains("for 1 ticks") && s.contains("the same song") && s.ends_with("none of ours after it"), "{s}");
+            assert_eq!(SOLO_WP.load(Ordering::Relaxed), 0, "nothing of ours in between: no wave player from before");
+            // the new song alone for one tick, then nothing of ours for a while: it still played on
+            close_tick(400); reg(4, 1.0, 0.1); reg(5, -1.0, 0.3);
+            close_tick(401); reg(5, -1.0, 0.3);
+            close_tick(600);
+            let s = take_overlap().unwrap();
+            assert!(s.ends_with("the second played on"), "{s}");
+            assert!(take_overlap().is_none());
+        }
+    }
+
+    #[test]
+    fn only_the_carriers_outgoing_song_is_silenced() {
+        use super::outgoing;
+        let (a, b) = (2.67f32.to_bits(), 2.16f32.to_bits());
+        assert_eq!(outgoing(2, [1, 2], [a, b], 1, false), 1, "the next song started: the one from before goes quiet");
+        assert_eq!(outgoing(2, [2, 1], [b, a], 1, false), 1, "whatever order they ran in");
+        assert_eq!(outgoing(2, [1, 2], [a, a], 1, false), 0, "the same song: another radio of the station keeps ours");
+        assert_eq!(outgoing(2, [1, 2], [a, b], 3, false), 0, "neither was playing before (tuned in to two at once)");
+        assert_eq!(outgoing(2, [1, 2], [a, b], 0, false), 0, "nothing known from before");
+        assert_eq!(outgoing(2, [1, 2], [a, b], 1, true), 0, "nothing of ours in between: not the tick before");
+        assert_eq!(outgoing(3, [1, 2], [a, b], 1, false), 0, "three of ours: keep all");
+        assert_eq!(outgoing(1, [1, 0], [a, 0], 1, false), 0, "one alone");
+        assert_eq!(outgoing(2, [1, 1], [a, b], 1, false), 0, "one wave player twice");
+        assert_eq!(outgoing(2, [1, 2], [f32::NAN.to_bits(), b], 1, false), 0, "not a headroom");
+        assert_eq!(outgoing(2, [1, 2], [a, 99f32.to_bits()], 1, false), 0, "not a headroom");
+    }
 
     #[test]
     fn saved_volume_legacy_and_muted() {
