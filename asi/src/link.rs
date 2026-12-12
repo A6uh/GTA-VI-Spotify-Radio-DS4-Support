@@ -1,14 +1,16 @@
 //! Step 5: the Spotify link in-process (replaces tools/radio_link.py). One thread of ours polls every 0.5 s:
-//! - the game: our station is current (radio object +0xF60 == clone) and the radio is on (+0x1000), or the game is
-//!   running wave players of our station at all (a world radio tuned to it; see game_plays_us);
+//! - the game: our station is current (radio object +0xF60 == clone) and the radio is on (+0x1000); after that, for as
+//!   long as the game goes on playing it (the car left running, a cutscene; see OWN_AT_MS); and with
+//!   `world_radios = true` in vi_radio.toml (off by default: it is the player's own Spotify), whenever the game is
+//!   running wave players of our station at all (a radio in the world tuned to it; see game_plays_us);
 //! - Spotify desktop through the Windows media session API (GlobalSystemMediaTransportControls, the same API
 //!   tools/spotify_ctl.py uses; no Spotify keys): plays while our station is on, pauses when the player leaves it
 //!   (only if it was playing for us), and puts each new title/artists into the wheel's song text (songs::set_song);
 //!   its play state also gates the in-car dancing (dance::MUSIC);
 //! - item 3 (inject.rs): while our station plays and the wave player hook is in, Spotify's own output is lowered to
 //!   -80 dB and its captured audio goes through the game. Leaving the station, Spotify keeps playing (lowered) for
-//!   GRACE, like a real station that plays on while you listen to another, so coming back (or scrolling past it on
-//!   the wheel) is instant; then it is paused and its volume put back. The game state is checked every 50 ms.
+//!   GRACE, so a short gap (the game briefly not playing it, scrolling away and back on the wheel) is bridged and
+//!   coming back is instant; then it is paused and its volume put back. The game state is checked every 50 ms.
 //! - Spotify already playing on the PC when the game world loads: paused once (`pause_on_start`, the default), so it
 //!   only plays through the station. With `pause_on_start = false` in vi_radio.toml it is left alone, and a Spotify
 //!   that was playing before the station took it is handed back playing (after HANDBACK_GRACE) when the player leaves.
@@ -28,9 +30,10 @@ use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 static STOP: AtomicBool = AtomicBool::new(false);
-/// After the player leaves our station Spotify plays on (lowered, inaudible) this long before it is paused.
-const GRACE: Duration = Duration::from_secs(30);
-/// Same, for a Spotify handed back playing (pause_on_start = false): short, or leaving the car would be 30 s of silence.
+/// After the player leaves our station Spotify plays on (lowered, inaudible) this long before it is paused. Short: the
+/// song moves on unheard meanwhile (30 s skipped half a minute of a song each time the wheel passed the station).
+const GRACE: Duration = Duration::from_secs(5);
+/// Same, for a Spotify handed back playing (pause_on_start = false): shorter, or leaving the car would be GRACE of silence.
 const HANDBACK_GRACE: Duration = Duration::from_secs(2);
 /// pause_on_start: only a Spotify seen playing this soon after the link starts (the world just loaded) is paused.
 const START_CHECK: Duration = Duration::from_secs(15);
@@ -105,7 +108,7 @@ struct Link {
     last_err: String,
     // all the song's artists (artists.rs, Spotify's accessibility tree; the media session has the first one only)
     artists: crate::artists::Artists,
-    raw: (String, String, String),  // the media session's title + artist + album the list below belongs to
+    raw: (String, String, String, i32), // the media session's title + artist + album + track number the list below belongs to
     all: Option<Vec<String>>,
     read_since: Option<Instant>,    // asking since then (the song changed); None: found or given up (read_wait)
     next_read: Instant,
@@ -151,7 +154,7 @@ fn run() {
     let mut l = Link { vol: crate::inject::SpotifyVolume::new(), last_stats: Instant::now(), left_at: None, last_want: false,
                        last_playing: false, mgr: None, next_mgr_try: Instant::now(), ours_playing: false, last_state: String::new(),
                        last_song: (String::new(), String::new()), last_err: String::new(),
-                       artists: crate::artists::Artists::new(), raw: (String::new(), String::new(), String::new()), all: None, read_since: None,
+                       artists: crate::artists::Artists::new(), raw: (String::new(), String::new(), String::new(), -2), all: None, read_since: None,
                        next_read: Instant::now(), last_early: 0,
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, start_check: None,
                        was_playing: false, loud, local: None, local_until: None,
@@ -160,6 +163,10 @@ fn run() {
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
     if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
+    let world = toml_bool(&toml, "world_radios").unwrap_or(false);
+    WORLD_RADIOS.store(world, Ordering::Relaxed);
+    log(if world { "link: world_radios = true: radios in the world tuned to the station play Spotify too" }
+        else { "link: only the player's own radio plays Spotify, also while the game goes on playing it after they get out (world_radios = true adds radios in the world)" });
     while !STOP.load(Ordering::SeqCst) {
         if let Err(e) = l.tick() {
             let s = format!("{e}");
@@ -197,6 +204,38 @@ const GAME_PLAYS_WINDOW_MS: u64 = 600;
 static HITS_SEEN: AtomicU64 = AtomicU64::new(0);
 static HITS_AT_MS: AtomicU64 = AtomicU64::new(0); // 0 = never
 static GAME_PLAYS: AtomicBool = AtomicBool::new(false);
+/// vi_radio.toml `world_radios` (default false): the game playing our station anywhere counts too, not only the
+/// player's own radio. Off, a radio elsewhere (a shop, another car) plays silence: Spotify does not run on unheard for
+/// it (a mission's 21 s of such plays, each 38 s or more after the player's car had stopped playing the station, moved a
+/// song on by 36 s, 2026-12-12).
+static WORLD_RADIOS: AtomicBool = AtomicBool::new(false);
+/// uptime_ms when the game's playing of our station last counted as the player's own radio (0 = never): set while the
+/// player's radio plays it, then kept up for as long as the game goes on playing it with no break over OWN_GAP_MS (the
+/// car the player got out of, still running; a cutscene). Out of the car the radio flag is 0 and, in the first tick, the
+/// station is no longer current while the flag is still 1 (log 95789, 96544, 96963), so the player's radio alone can't
+/// tell. Once the game has stopped for longer, a radio it plays later is not the player's. Written by tick() only.
+static OWN_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// The longest break in the game's playing that still continues the player's own radio: GRACE (past it, Spotify has
+/// been paused anyway).
+const OWN_GAP_MS: u64 = GRACE.as_millis() as u64;
+
+/// uptime_ms of the last tick(): the time since then was not looked at.
+static TICK_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The own-radio time (OWN_AT_MS) after this check: now while the player's radio plays our station, or while the game
+/// plays it and the own radio has not run out. Not while the player's radio is on another station (`other`): the wheel
+/// passing ours plays it too, and must not keep the own radio going; a moment of it (a car exit's first tick) can't end
+/// it either, only OWN_GAP_MS of it. Pure: tick() stores it, want_now() only uses it.
+fn own_credit(by_radio: bool, other: bool, plays: bool, at_ms: u64, prev_ms: u64, now_ms: u64) -> u64 {
+    if by_radio || (plays && !other && own_alive(at_ms, prev_ms, now_ms)) { now_ms } else { at_ms }
+}
+/// Within OWN_GAP_MS, or kept up at the last tick (prev_ms): a tick held up by Spotify (its accessibility tree, the
+/// media session) is no break in the game's playing.
+fn own_alive(at_ms: u64, prev_ms: u64, now_ms: u64) -> bool {
+    at_ms != 0 && (at_ms == prev_ms || now_ms.saturating_sub(at_ms) <= OWN_GAP_MS)
+}
+/// The game playing our station counts: it is the player's own radio, or world_radios lets any radio count.
+fn game_counts(plays: bool, own: bool, world: bool) -> bool { plays && (own || world) }
 
 fn uptime_ms() -> u64 {
     static T0: OnceLock<Instant> = OnceLock::new();
@@ -221,17 +260,22 @@ fn game_plays_us() -> bool {
     plays
 }
 
-/// Our station plays for the player (driver or passenger, or on the headphones) with the radio on, or the game plays
-/// it at any receiver (a world radio). Reads only (and the game's own vehicle -> emitter lookup, see
-/// game::player_station).
+/// Our station plays for the player (driver or passenger, or on the headphones) with the radio on, the game goes on
+/// playing it after that (OWN_AT_MS), or (world_radios) the game plays it at any receiver. Same answer as tick() gives;
+/// reads only (and the game's own vehicle -> emitter lookup, see game::player_station).
 fn want_now() -> bool {
     let image = crate::image_base();
     if image == 0 { return false; }
     let r = radio_object(image);
     let clone = crate::setup::CLONE.load(Ordering::Relaxed);
     if r == 0 || clone == 0 { return false; }
-    let by_game = game_plays_us();
-    by_game || (radio_on(r) && unsafe { player_station(image, r) } == clone)
+    let plays = game_plays_us(); // always evaluated: it follows the hit count
+    let (cur, on) = (unsafe { player_station(image, r) }, radio_on(r));
+    let by_radio = on && cur == clone;
+    let other = on && cur != 0 && cur != clone;
+    let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
+    let own = own_alive(own_credit(by_radio, other, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now), prev, now);
+    by_radio || game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed))
 }
 
 impl Link {
@@ -271,7 +315,14 @@ impl Link {
         // the player's car radio, driver or passenger (current_station alone is 0 for a passenger)
         let (cur, on) = if r != 0 { (unsafe { player_station(image, r) }, radio_on(r)) } else { (0, false) };
         let by_radio = clone != 0 && cur == clone && on;
-        let by_game = clone != 0 && game_plays_us(); // always evaluated: it follows the hit count
+        let plays = clone != 0 && game_plays_us(); // game_plays_us always runs once set up: it follows the hit count
+        let other = on && cur != 0 && cur != clone; // the player's radio on another station
+        let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
+        let own_at = own_credit(by_radio, other, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
+        OWN_AT_MS.store(own_at, Ordering::Relaxed);
+        TICK_AT_MS.store(now, Ordering::Relaxed);
+        let own = plays && own_alive(own_at, prev, now);
+        let by_game = game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed));
         let want = by_radio || by_game;
         let skips = crate::pad::take(); // controller presses (pad.rs): acted on below, or dropped
         // Lower Spotify only while a started capture can feed the game; errors/restarters restore desktop output.
@@ -300,6 +351,7 @@ impl Link {
             self.last_carrier = cdb.to_bits();
             log(&format!("inject: carrier song headroom {cdb:+.2} dB, our audio raised by it"));
         }
+        if let Some(s) = crate::inject::take_overlap() { log(&format!("inject: {s}")); }
         if crate::inject::feeding() && self.last_stats.elapsed() >= Duration::from_secs(30) {
             self.last_stats = Instant::now();
             log(&format!("inject: {}", crate::inject::stats()));
@@ -396,7 +448,8 @@ impl Link {
             self.ours_playing = false; // paused by the player after leaving: no longer ours (a later tune-in asks again)
         }
         if !title.is_empty() {
-            let raw = (title.clone(), artist.clone(), album.clone());
+            // the track number too: a local file and the streamed song can share the rest (local is decided anew)
+            let raw = (title.clone(), artist.clone(), album.clone(), track_no);
             if raw != self.raw {
                 self.raw = raw;
                 self.all = None;
@@ -413,12 +466,20 @@ impl Link {
             // a local file? (loud.rs) A streamed song has a track number (0 for local files, seen 2026-12-10) and links
             // in Spotify's bar; a local file shows there as text. Checked before the artists: a local file has no links.
             if self.local.is_none() {
-                if self.all.is_some() || track_no != 0 {
+                // in Spotify's list of local files (files.rs measured it from its file): with no track number, a local
+                // file at once (Crashëd Dat Bitch played as streamed, 4 dB too loud, when the bar search missed it
+                // after quick skips, 2026-12-12); with one, a local file tagged with one or a streamed song of the same
+                // title, artist and album: the bar or the artist links tell, else the list
+                let listed = self.loud.has_file(&key);
+                if listed && track_no == 0 {
+                    self.local = Some(true);
+                } else if self.all.is_some() || (track_no != 0 && !listed) {
                     self.local = Some(false);
                 } else if self.artists.local_bar(&title) == Some(true) {
                     self.local = Some(true);
                 } else if self.local_until.map_or(true, |t| Instant::now() >= t) {
-                    self.local = Some(!self.artists.available()); // Spotify's page unreadable: the track number decides
+                    // not seen in the bar: listed, a local file; else Spotify's page unreadable: the track number decides
+                    self.local = Some(listed || !self.artists.available());
                 }
             }
             if self.local == Some(true) { self.read_since = None; } // no artist links to wait for
@@ -445,7 +506,8 @@ impl Link {
             }
             self.publish_song(&title, &artist);
         }
-        self.state(format!("ours={want} radio_on={on}{}{} spotify={} {title}", if by_game && !by_radio { " via=game" } else { "" },
+        let via = if by_radio || !by_game { "" } else if own { " via=own" } else { " via=world" };
+        self.state(format!("ours={want} radio_on={on}{via}{} spotify={} {title}",
             if grace { " (grace)" } else { "" }, status_name(status)));
         Ok(())
     }
@@ -454,7 +516,7 @@ impl Link {
 /// Immediately usable session metadata, with the full artist list substituted when it becomes available.
 fn song_text(title: &str, artist: &str, all: Option<&[String]>) -> (String, String) {
     let (title, feats) = split_features(title);
-    let mut artists = all.map(|a| a.to_vec()).unwrap_or_else(|| vec![artist.to_string()]);
+    let mut artists = all.map(|a| a.to_vec()).unwrap_or_else(|| tag_artists(artist));
     add_features(&mut artists, feats, all.is_none());
     artists.retain(|a| !a.is_empty());
     (title, crate::artists::join(&artists))
@@ -495,6 +557,23 @@ pub fn split_artists(who: &str) -> Vec<String> {
     }
     out.retain(|a| !a.is_empty());
     out
+}
+
+/// The media session's one artist string (a local file's tag) as names, so the wheel joins them like Spotify's list:
+/// "Yeat, Lil Uzi Vert" -> [Yeat, Lil Uzi Vert] ("Yeat & Lil Uzi Vert"), "A; B; C" -> "A, B & C". Left whole: a string
+/// that already has "&" or the word "and" (already joined, or a name like "Earth, Wind & Fire"); a part starting with
+/// "The " stays with the one before (Tyler, The Creator).
+fn tag_artists(tag: &str) -> Vec<String> {
+    let lower = tag.to_ascii_lowercase();
+    if tag.contains('&') || split_artists(&lower.replace([',', ';'], " ")).len() > 1 { return vec![tag.to_string()]; }
+    let mut out: Vec<String> = Vec::new();
+    for part in tag.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        match out.last_mut() {
+            Some(last) if part.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("the ")) => { last.push_str(", "); last.push_str(part); }
+            _ => out.push(part.to_string()),
+        }
+    }
+    if out.is_empty() { vec![tag.to_string()] } else { out }
 }
 
 /// Appends the featured artists not credited yet. `whole_tag`: `artists` is the media session's one artist string (a
@@ -622,6 +701,86 @@ mod tests {
         assert_eq!(f("A (feat. Sand Man & Andy)"), ("A".into(), v(&["Sand Man", "Andy"])));
         assert_eq!(f("Remix (with X) - feat. Y"), ("Remix".into(), v(&["X", "Y"])));
         assert_eq!(f("Weird ( unclosed feat. X"), ("Weird ( unclosed".into(), v(&["X"])));
+    }
+    // one tick: (ms, player's radio on our station, on another station, game plays it) -> Spotify wanted (world_radios
+    // off), as tick() does it: the credit stored and the tick time kept
+    struct Ticks { at: u64, prev: u64 }
+    impl Ticks {
+        fn step(&mut self, ms: u64, by_radio: bool, other: bool, plays: bool) -> bool {
+            self.at = own_credit(by_radio, other, plays, self.at, self.prev, ms);
+            let own = own_alive(self.at, self.prev, ms);
+            self.prev = ms;
+            by_radio || game_counts(plays, own, false)
+        }
+    }
+    #[test]
+    fn own_radio_plays_until_the_game_stops_it() {
+        let mut t = Ticks { at: 0, prev: 0 };
+        assert!(!t.step(1_000, false, false, true)); // never on our station: a shop, another car
+        assert!(t.step(10_000, true, false, true)); // in the car on our station
+        // out of the car: radio flag still 1 but another station current (log 95789), then 0; the car plays on
+        assert!(t.step(10_250, false, true, true));
+        for ms in (10_500..=70_000).step_by(250) { assert!(t.step(ms, false, false, true)); } // last play seen at 70_000
+        assert!(!t.step(70_250, false, false, false)); // the game stops it: Spotify only in GRACE
+        assert!(t.step(70_000 + OWN_GAP_MS, false, false, true)); // plays again within GRACE: still the same radio
+        assert!(!t.step(80_000, false, false, false));
+        // the game plays it again 38 s later (a mission, log 96157): not the player's radio
+        assert!(!t.step(118_000, false, false, true));
+        assert!(!t.step(118_250, false, false, true)); // and plays going on don't make it one
+        assert!(t.step(120_000, true, false, true)); // tuned to it again
+        assert!(!t.step(120_250, false, false, false));
+        assert!(!t.step(120_000 + OWN_GAP_MS + 1, false, false, true)); // just over the gap: not continued
+    }
+    #[test]
+    fn wheel_passing_ours_does_not_keep_it() {
+        let mut t = Ticks { at: 0, prev: 0 };
+        assert!(t.step(1_000, true, false, true)); // on our station
+        // tuned to another station; the wheel passes ours, the game keeps playing it: at most OWN_GAP_MS more
+        for ms in (1_250..=1_000 + OWN_GAP_MS).step_by(250) { assert!(t.step(ms, false, true, true)); }
+        assert!(!t.step(1_000 + OWN_GAP_MS + 250, false, true, true));
+        assert!(!t.step(1_000 + OWN_GAP_MS + 500, false, false, true)); // and it is gone for good
+        // never on ours, on another station: the wheel passing ours (log 78596) plays nothing
+        let mut t = Ticks { at: 0, prev: 0 };
+        assert!(!t.step(1_000, false, true, true));
+    }
+    #[test]
+    fn a_held_up_tick_is_no_break() {
+        let mut t = Ticks { at: 0, prev: 0 };
+        assert!(t.step(1_000, true, false, true));
+        assert!(t.step(1_250, false, false, true)); // out of the car, the car plays on
+        assert!(t.step(9_250, false, false, true)); // the next tick 8 s later (Spotify held it up): still playing
+        assert!(t.step(9_500, false, false, true));
+        // but time looked at counts: played at 9_500, stopped, nothing for over GRACE, plays again: not continued
+        assert!(!t.step(9_750, false, false, false));
+        for ms in (10_000..=9_500 + OWN_GAP_MS).step_by(250) { assert!(!t.step(ms, false, false, false)); }
+        assert!(!t.step(9_500 + OWN_GAP_MS + 250, false, false, true));
+    }
+    #[test]
+    fn world_radios_count_any_play() {
+        assert!(game_counts(true, false, true));
+        assert!(!game_counts(false, true, true)); // nothing playing: nothing to count
+        assert!(game_counts(true, true, false));
+        assert!(!game_counts(true, false, false));
+        assert!(!own_alive(0, 0, 1)); // never set
+    }
+    #[test]
+    fn local_file_tags_joined_like_spotify() {
+        let s = |artist: &str| song_text("Song", artist, None).1;
+        assert_eq!(s("Yeat, Lil Uzi Vert"), "Yeat & Lil Uzi Vert");
+        assert_eq!(s("A; B; C"), "A, B & C");
+        assert_eq!(s(" A ,, B "), "A & B");
+        assert_eq!(s("Yeat"), "Yeat");
+        assert_eq!(s("Tyler, The Creator"), "Tyler, The Creator");
+        assert_eq!(s("Tyler, The Creator, Kali Uchis"), "Tyler, The Creator & Kali Uchis");
+        assert_eq!(s("Earth, Wind & Fire"), "Earth, Wind & Fire");
+        assert_eq!(s("Peter, Paul and Mary"), "Peter, Paul and Mary");
+        assert_eq!(s("Yeat, Andy"), "Yeat & Andy"); // "and" inside a word
+        assert_eq!(s("Señor, Ñandú"), "Señor & Ñandú");
+        // with a feature in the title: credited once (was "Sheck Wes, Yeat" + nothing; now joined)
+        assert_eq!(song_text("Song (feat. Yeat)", "Sheck Wes, Yeat", None).1, "Sheck Wes & Yeat");
+        assert_eq!(song_text("Song (feat. Future)", "Yeat, Lil Uzi Vert", None).1, "Yeat, Lil Uzi Vert & Future");
+        // Spotify's own list is never split
+        assert_eq!(song_text("Song", "x", Some(&v(&["Tyler, The Creator", "Yeat"]))).1, "Tyler, The Creator & Yeat");
     }
     #[test]
     fn credited_once() {
